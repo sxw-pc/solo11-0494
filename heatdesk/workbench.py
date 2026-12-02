@@ -5,10 +5,30 @@ from contextlib import closing
 
 from .shift import open_items
 from .supplement import delivery_table
+from .reschedule import (
+    ScheduleError,
+    extract_submission,
+    solve as solve_reschedule,
+)
 
 
 class RuleError(ValueError):
     pass
+
+
+# Alternative action names accepted on the ``do`` entry point; every alias is
+# served by the same batch reschedule implementation.
+RESCHEDULE_ALIASES = {
+    'reschedule': 'reschedule',
+    'reschedule_windows': 'reschedule',
+    'reschedule_batch': 'reschedule',
+    'reschedule_slots': 'reschedule',
+    'move_windows': 'reschedule',
+    'move_window': 'reschedule',
+    'move': 'reschedule',
+    'replan': 'reschedule',
+    'replan_windows': 'reschedule',
+}
 
 
 def require(condition, code, **details):
@@ -52,10 +72,15 @@ class State:
         'district', 'source', 'branch', 'window', 'request', 'withdraw', 'commit',
         'execute', 'finalize', 'permit', 'hold', 'trial', 'evidence', 'review',
         'estimate', 'reconcile', 'promise', 'payout', 'dispute',
+        'reschedule', 'reschedule_windows', 'reschedule_batch', 'reschedule_slots',
+        'move_windows', 'move_window', 'move', 'replan', 'replan_windows',
     )
     queries = ('configuration', 'field', 'meter', 'shift', 'supplement')
     roles = {
-        'dispatch': ('district', 'source', 'branch', 'window', 'request', 'withdraw', 'commit', 'finalize'),
+        'dispatch': ('district', 'source', 'branch', 'window', 'request', 'withdraw', 'commit',
+                     'finalize', 'reschedule', 'reschedule_windows', 'reschedule_batch',
+                     'reschedule_slots', 'move_windows', 'move_window', 'move', 'replan',
+                     'replan_windows'),
         'field': ('execute', 'permit', 'hold', 'trial', 'evidence', 'estimate', 'payout', 'dispute'),
         'meter': ('review', 'reconcile', 'promise'),
     }
@@ -72,6 +97,8 @@ class State:
         self.evidences = {}
         self.accounts = {}
         self.receipts = {}
+        self.reschedules = []
+        self.reschedule_principle = None
         self.at = 0
 
     def _version(self, history, identifier, effective, **data):
@@ -126,7 +153,8 @@ class State:
         require(isinstance(damaged, list), 'invalid_damaged_branches')
         for branch in damaged:
             get(self.branches, branch)
-        row = dict(id=id, start=start, end=end, demand=demand, damaged=sorted(set(damaged)), finalized=False)
+        row = dict(id=id, start=start, end=end, demand=demand, damaged=sorted(set(damaged)),
+                   finalized=False, plan_rev=0)
         require(not any(overlaps(row, other) for other in self.windows.values()), 'window_overlap')
         self.windows[id] = row
         return row
@@ -230,15 +258,85 @@ class State:
             request.update(status='committed', committed_at=self.at)
         return dict(window=window, decisions=decisions)
 
+    def reschedule(self, **data):
+        """Submit several unstarted windows with candidate starts; choose the
+        globally feasible assignment under the selected principle and apply it
+        atomically.  A failed solve mutates nothing (the journal only records
+        successful commands)."""
+        try:
+            principle, raw_batch = extract_submission(data, self.reschedule_principle)
+            batch, best, feasible_count, combination_count = solve_reschedule(
+                self, raw_batch, principle)
+        except ScheduleError as error:
+            raise RuleError(error.code, error.details) from error
+
+        choice = best['choice']
+        batch_ids = [wid for wid, _ in batch]
+        windows_out = []
+        moved_count = 0
+        total_move = 0
+        max_move = 0
+        for wid in batch_ids:
+            row = self.windows[wid]
+            old_start = row['start']
+            new_start = choice[wid]
+            duration = row['end'] - old_start
+            move = abs(new_start - old_start)
+            moved = new_start != old_start
+            # Every actual move opens a new schedule generation: permits
+            # stamped with an older generation stop being valid and never
+            # regain validity, even if the window later returns to its slot.
+            if moved:
+                row['plan_rev'] = row.get('plan_rev', 0) + 1
+                moved_count += 1
+            row['start'] = new_start
+            row['end'] = new_start + duration
+            total_move += move
+            max_move = max(max_move, move)
+            current_permit = next((permit for permit in self.permits.values()
+                                   if permit['window'] == wid
+                                   and permit.get('plan_rev', 0) == row['plan_rev']), None)
+            old_permit_ids = [permit['id'] for permit in self.permits.values()
+                              if permit['window'] == wid and permit is not current_permit]
+            windows_out.append(dict(
+                id=wid, old_start=old_start, new_start=new_start,
+                start=new_start, end=row['end'], duration=duration,
+                move_minutes=move, moved=moved, plan_rev=row['plan_rev'],
+                permit_id=current_permit['id'] if current_permit else None,
+                permit_valid=current_permit is not None,
+                requires_new_permit=moved,
+                previous_permit_ids=sorted(old_permit_ids),
+            ))
+        self.reschedule_principle = principle
+        record = dict(at=self.at, principle=principle, order=batch_ids,
+                      schedule=[dict(window=wid, start=choice[wid], end=self.windows[wid]['end'])
+                                for wid in batch_ids],
+                      changed_windows=moved_count, total_move_minutes=total_move,
+                      max_move_minutes=max_move)
+        self.reschedules.append(record)
+        return dict(action='reschedule', principle=principle, at=self.at,
+                    order=batch_ids, schedule=record['schedule'], windows=windows_out,
+                    changed_windows=moved_count, total_move_minutes=total_move,
+                    max_move_minutes=max_move, feasible_schedules=feasible_count,
+                    considered_combinations=combination_count)
+
     def _shared(self, left, right):
         a = self.branches[left]
         b = self.branches[right]
         return left == right or (a['boundary'] is not None and a['boundary'] == b['boundary'])
 
+    def _current_permits(self, window, branch):
+        """Permits bound to this window/branch AND to its current schedule
+        generation.  A permit issued before a reschedule carries the older
+        ``plan_rev`` and stays on record but no longer authorises work."""
+        return [row for row in self.permits.values()
+                if row['window'] == window['id'] and row['branch'] == branch
+                and row.get('plan_rev', 0) == window.get('plan_rev', 0)]
+
     def _permit_blocks(self, window, branch):
         blocks = [dict(code='active_hold', hold=row['id'], branch=row['branch'])
                   for row in self.holds.values() if not row['released'] and self._shared(branch, row['branch'])]
-        if not any(row['window'] == window['id'] and row['branch'] == branch for row in self.permits.values()):
+        if not self._current_permits(window, branch):
             blocks.append(dict(code='permit_required', branch=branch, window=window['id']))
         for row in self.trials.values():
             prior = self.windows[row['window']]
@@ -252,9 +350,12 @@ class State:
         new(self.permits, id)
         row = self._window_action(window)
         require(get(self.branches, branch)['district'] in row['demand'], 'district_outside_window')
-        require(not any(item['window'] == window and item['branch'] == branch for item in self.permits.values()),
+        require(not any(item['window'] == window and item['branch'] == branch
+                        and item.get('plan_rev', 0) == row.get('plan_rev', 0)
+                        for item in self.permits.values()),
                 'permit_exists')
-        item = dict(id=id, window=window, branch=branch, issued_at=self.at)
+        item = dict(id=id, window=window, branch=branch, issued_at=self.at,
+                    plan_rev=row.get('plan_rev', 0))
         self.permits[id] = item
         return item
 
@@ -268,6 +369,11 @@ class State:
     def trial(self, id, permit, deadline):
         new(self.trials, id)
         permit_row = get(self.permits, permit)
+        permit_window = get(self.windows, permit_row['window'])
+        require(permit_row.get('plan_rev', 0) == permit_window.get('plan_rev', 0),
+                'permit_not_current', permit=permit, window=permit_window['id'],
+                permit_revision=permit_row.get('plan_rev', 0),
+                schedule_revision=permit_window.get('plan_rev', 0))
         window = self._window_action(permit_row['window'], executing=True)
         branch = permit_row['branch']
         blocks = self._permit_blocks(window, branch)
@@ -574,7 +680,8 @@ class Workbench:
     @staticmethod
     def _apply(state, at, action, data):
         state.at = at
-        return getattr(state, action)(**data)
+        target = RESCHEDULE_ALIASES.get(action, action)
+        return getattr(state, target)(**data)
 
     def _run(self, commands=(), query=None):
         with closing(self._session()) as db, db:

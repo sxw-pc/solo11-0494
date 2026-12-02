@@ -25,8 +25,30 @@ python3 -B -m unittest
 | `request` | `id, window, branch, source, heat, order`，可选 `replaces` 指向同窗口同片区已承诺请求 |
 | `withdraw` | `request` |
 | `commit`, `finalize` | `window` |
+| `reschedule` | `principle, windows`；`windows` 为 `[{"id":窗口编号,"starts":[可用整数分钟起点,...]}]`，也接受 `{"窗口编号":[起点,...]}` 映射或 `window_ids` + `start_options` 平行数组。`principle` 取 `min_changes`（最少改动班次）或 `min_max_move`（控制单班最大挪动），缺省沿用上一笔改期选定的原则，再缺省为 `min_changes` |
 
 窗口先按 `order` 升序安排候选，同序优先承接能覆盖更多关键服务缺口的请求，再按请求 ID 排序。每片区在每窗口可保留一项承诺。共享热源的窗口容量与窗口间最小停机分钟数均计入分配。替代获准时原承诺和新承诺原子交换。已实际投运的记录在封账后转为已完成，并继续计入后续窗口的停机间隔。片区配置在引用它的窗口登记后固定，热源配置在相关承诺成立后固定。可登记随后窗口生效的版本。
+
+### 批量改期 `reschedule`
+
+道路封闭后，调度员用一笔 `do reschedule` 同时提交若干**尚未开始且未封账**的窗口和各自可用的整数分钟起点（CLI 的 `--at` 即办理时刻，任何入选起点不得早于它）。各窗口的持续时长不变，批次按原登记的时间先后保持顺序；未列入批次的窗口留在原位。系统枚举所有候选起点组合，在整套可行排程中按选定原则求最优，而不是逐班取最近时刻。
+
+可行性核对与 `commit` 分配同一套规则，并全部按**新起点当时生效**的配置计算：新时段不得与留在原位的窗口或批次内其他窗口重叠；新起点的片区配置仍满足原需求；原承诺编号、支路和 kWh 不变，其支路片区在新起点的热源版本中仍接入；同一窗口同一热源的已承诺（含运行、已完成）热量不超过该版本容量；同一热源任意两个有占用的窗口之间，按较晚窗口**新起点**生效的 `min_off` 留足停机时间，已完成的热源占用同样计入。任一组合不可行时继续搜索；全部组合无解则以 `no_feasible_schedule` 整笔退回，不写日志、不改时刻、不作废许可。
+
+两种原则的排序键（均取最小）为：
+
+* `min_changes`（尽可能少动已排班次）：`(移动窗口数, 总移动分钟数, 新起点向量)`；
+* `min_max_move`（控制任一班被挪动的幅度）：`(单班最大绝对移动分钟数, 总移动分钟数, 新起点向量)`。
+
+移动量为新旧起点的绝对差；前两项同分后，按原窗口顺序比较新起点向量，取字典序最小的一组。原则由本笔输入选定并记在账上；后续省略 `principle` 的改期沿用最近一次选择。返回值含每个窗口的 `old_start/new_start/move_minutes/moved/plan_rev`、`changed_windows`、`total_move_minutes`、`max_move_minutes`、`feasible_schedules` 与最终 `schedule`。
+
+窗口每发生一次实际移动，其排程世代 `plan_rev` 加一；签发许可时盖当前世代戳。旧许可随即对新排程失效（`query shift`/`query field` 的门禁给出 `permit_required`），即使窗口后来改回原时段，旧世代许可也不会恢复效力；移动过的窗口必须用现有 `field permit` 动作针对本次排程重新取得许可（新许可使用新编号，同一窗口支路在同一世代只允许一张有效许可）。拿旧许可编号发起 `trial` 会以 `permit_not_current` 拒绝。改期命令本身是普通日志命令：用同一 `--key` 重试返回原结果且不重复应用；改期前时刻的 `query shift` 仍重放出原时段与原许可。离线验收见 `tests/test_reschedule.py`。
+
+```sh
+python3 -m heatdesk --db duty.sqlite3 do reschedule --at 5 --role dispatch --key resched-1 \
+  --data '{"principle":"min_changes","windows":[{"id":"A","starts":[7,10]},{"id":"B","starts":[17,24]}]}'
+python3 -m heatdesk --db duty.sqlite3 query shift --at 4 --data '{"window":"B"}'
+```
 
 实测量与弥补缺口所需的蓄热共同组成有效热量。封账后未消耗的蓄热可以带入下一窗口，新的片区配置可录入重新测定的蓄热。前一窗口未封账时，调度预览保守地采用零可结转蓄热。`field` 查询列出候选的排序与资源阻塞、现有承诺、投运尝试，以及各片区的当前和计划缺口。`recoverable` 表示计划可达到关键服务底线。
 

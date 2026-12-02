@@ -60,11 +60,14 @@ def open_items(at, snapshot, *, trials, permits, earlier_unfinalized):
         current_trial = next((row for row in snapshot['trials'] if row['branch'] == branch), None)
         if current_trial is not None:
             trial_ids.add(current_trial['id'])
+        current_permit = next((row for row in snapshot['permits']
+                               if row['branch'] == branch
+                               and row.get('plan_rev', 0) == snapshot['window'].get('plan_rev', 0)), None)
         items.append(dict(kind='commitment', id=request['id'], record=request,
                           blockers=blockers, disposition=disposition,
                           role=None if expired else 'field',
                           next_action='execute' if disposition == 'crew' else None,
-                          permit=next((row for row in snapshot['permits'] if row['branch'] == branch), None),
+                          permit=current_permit,
                           trials=[dict(record=trials[key], evidence=evidence_for('trial', key))
                                   for key in sorted(trial_ids)]))
 
