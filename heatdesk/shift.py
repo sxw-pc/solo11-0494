@@ -9,10 +9,12 @@ def _evidence_task(kind, record, evidence, **context):
                 next_action='review' if pending else 'evidence', **context)
 
 
-def open_items(at, snapshot, *, trials, permits, earlier_unfinalized):
+def open_items(at, snapshot, *, trials, permits, earlier_unfinalized,
+               link_items=(), reserved_requests=()):
     window = snapshot['window']
     gate_map = snapshot['branch_blockers']
-    items = []
+    reserved = set(reserved_requests)
+    items = list(link_items)
     evidence_by_target = {}
     for evidence in snapshot['evidence']:
         evidence_by_target.setdefault((evidence['kind'], evidence['target']), []).append(evidence)
@@ -45,6 +47,10 @@ def open_items(at, snapshot, *, trials, permits, earlier_unfinalized):
 
     for request in snapshot['requests']:
         if request['status'] not in ('committed', 'unfulfilled'):
+            continue
+        if request['id'] in reserved:
+            # Linked groups dispatch as whole groups via link_group items;
+            # a single commitment must never be dispatched on its own.
             continue
         branch = request['branch']
         blockers = list(gate_map[branch])
