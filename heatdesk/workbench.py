@@ -3,6 +3,9 @@ import json
 import sqlite3
 from contextlib import closing
 
+from .shift import open_items
+from .supplement import delivery_table
+
 
 class RuleError(ValueError):
     pass
@@ -50,7 +53,7 @@ class State:
         'execute', 'finalize', 'permit', 'hold', 'trial', 'evidence', 'review',
         'estimate', 'reconcile', 'promise', 'payout', 'dispute',
     )
-    queries = ('configuration', 'field', 'meter')
+    queries = ('configuration', 'field', 'meter', 'shift', 'supplement')
     roles = {
         'dispatch': ('district', 'source', 'branch', 'window', 'request', 'withdraw', 'commit', 'finalize'),
         'field': ('execute', 'permit', 'hold', 'trial', 'evidence', 'estimate', 'payout', 'dispute'),
@@ -423,6 +426,16 @@ class State:
         return dict(window=row, service=service, decisions=decisions, requests=requests,
                     permits=permits, trials=trials, holds=holds, evidence=evidence, branch_blockers=gates,
                     trial_blockers={branch['id']: self._permit_blocks(row, branch['id']) for branch in relevant})
+
+    def shift(self, window):
+        snapshot = self.field(window)
+        earlier_unfinalized = [row['id'] for row in sorted(self.windows.values(), key=lambda row: row['start'])
+                               if row['end'] <= snapshot['window']['start'] and not row['finalized']]
+        return open_items(self.at, snapshot, trials=self.trials, permits=self.permits,
+                          earlier_unfinalized=earlier_unfinalized)
+
+    def supplement(self, district, start, end):
+        return delivery_table(self.at, district, start, end, self.meter(district, start, end))
 
     def _append_revision(self, account, heat, kind, reference, windows=()):
         revision = dict(number=len(account['revisions']) + 1, shortage_kwh=heat,
