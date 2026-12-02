@@ -3,6 +3,7 @@ import json
 import sqlite3
 from contextlib import closing
 
+from .funding import choose_funds, feasible
 from .shift import open_items
 from .supplement import delivery_table
 
@@ -51,13 +52,13 @@ class State:
     commands = (
         'district', 'source', 'branch', 'window', 'request', 'withdraw', 'commit',
         'execute', 'finalize', 'permit', 'hold', 'trial', 'evidence', 'review',
-        'estimate', 'reconcile', 'promise', 'payout', 'dispute',
+        'estimate', 'reconcile', 'fund', 'promise', 'payout', 'dispute',
     )
     queries = ('configuration', 'field', 'meter', 'shift', 'supplement')
     roles = {
         'dispatch': ('district', 'source', 'branch', 'window', 'request', 'withdraw', 'commit', 'finalize'),
         'field': ('execute', 'permit', 'hold', 'trial', 'evidence', 'estimate', 'payout', 'dispute'),
-        'meter': ('review', 'reconcile', 'promise'),
+        'meter': ('review', 'reconcile', 'fund', 'promise'),
     }
 
     def __init__(self):
@@ -72,6 +73,7 @@ class State:
         self.evidences = {}
         self.accounts = {}
         self.receipts = {}
+        self.funds = {}
         self.at = 0
 
     def _version(self, history, identifier, effective, **data):
@@ -452,7 +454,7 @@ class State:
         households = sorted(name(item) for item in households)
         require(len(set(households)) == len(households), 'duplicate_household')
         row = dict(id=id, district=district, start=start, end=end, households=households,
-                   revisions=[], promises=[], receipts=[], disputes=[])
+                   revisions=[], promises=[], receipts=[], disputes=[], funds=[])
         require(not any(other['district'] == district and overlaps(row, other)
                         for other in self.accounts.values()), 'compensation_period_overlap')
         self._append_revision(row, number(shortage), 'field_estimate', reference)
@@ -491,8 +493,56 @@ class State:
             pending['resolution'] = row['revisions'][-1]['number']
         return self._balance(row)
 
+    def fund(self, id, account, limit, households):
+        new(self.funds, id)
+        row = get(self.accounts, account)
+        require(isinstance(households, list) and bool(households), 'invalid_households')
+        households = sorted(name(item) for item in households)
+        require(len(set(households)) == len(households), 'duplicate_household')
+        require(all(item in row['households'] for item in households), 'household_outside_account')
+        item = dict(id=id, account=account, limit_kwh=number(limit), households=households, at=self.at)
+        self.funds[id] = item
+        row['funds'].append(item)
+        return item
+
+    def _funds(self, account):
+        return list(account['funds'])
+
+    def _fund_paid(self, account):
+        paid = {}
+        for receipt in account['receipts']:
+            for line in receipt.get('funds', ()):
+                paid[line['id']] = paid.get(line['id'], 0) + line['heat_kwh']
+        return paid
+
+    def _unpaid(self, account, balances):
+        """Per-household outstanding promise and per-fund unspent capacity."""
+        demand = {(account['id'], household): max(0, balance['promised_kwh'] - balance['paid_kwh'])
+                  for household, balance in balances.items()}
+        paid = self._fund_paid(account)
+        capacity = {fund['id']: max(0, fund['limit_kwh'] - paid.get(fund['id'], 0))
+                    for fund in self._funds(account)}
+        return demand, capacity
+
+    def _eligible(self, account):
+        return {fund['id']: {(fund['account'], household) for household in fund['households']}
+                for fund in self._funds(account)}
+
+    def _fund_arrangement(self, account, balances):
+        demand, capacity = self._unpaid(account, balances)
+        eligible = self._eligible(account)
+        if not feasible(demand, capacity, eligible):
+            blocked = [fund['id'] for fund in self._funds(account)
+                       if capacity[fund['id']] < sum(amount for node, amount in demand.items()
+                                                     if node in eligible[fund['id']])]
+            require(False, 'fund_capacity', funds=blocked or [fund['id'] for fund in self._funds(account)])
+        return demand, capacity, eligible
+
     def _balance(self, account):
         households = account['households']
+        funds = self._funds(account)
+        paid_funds = self._fund_paid(account)
+        pending_dispute = any(item['resolution'] is None for item in account['disputes'])
         quota, remainder = divmod(account['revisions'][-1]['shortage_kwh'], len(households))
         balances = {}
         for index, household in enumerate(households):
@@ -500,10 +550,16 @@ class State:
             promised = sum(item['heat_kwh'] for item in account['promises'] if item['household'] == household)
             paid = sum(item['heat_kwh'] for item in account['receipts'] if item['household'] == household)
             remaining = max(0, entitlement - paid)
+            outstanding = max(0, promised - paid)
             balances[household] = dict(entitlement_kwh=entitlement, promised_kwh=promised, paid_kwh=paid,
                                        balance_kwh=remaining, excess_paid_kwh=max(0, paid - entitlement),
-                                       claimable_kwh=max(0, min(remaining, promised - paid)))
-        if any(item['resolution'] is None for item in account['disputes']):
+                                       claimable_kwh=0 if pending_dispute else max(0, min(remaining, outstanding)),
+                                       outstanding_promised_kwh=outstanding,
+                                       funded_kwh=(sum(line['heat_kwh'] for item in account['receipts']
+                                                       if item['household'] == household
+                                                       for line in item.get('funds', ()))
+                                                   if funds else None))
+        if pending_dispute:
             status = 'under_review'
         elif all(item['balance_kwh'] == 0 for item in balances.values()) and account['receipts']:
             status = 'supplied'
@@ -514,14 +570,28 @@ class State:
         else:
             status = 'assessed'
         return dict(account, status=status, covered_households=len(households), balances=balances,
-                    balance_kwh=sum(item['balance_kwh'] for item in balances.values()))
+                    balance_kwh=sum(item['balance_kwh'] for item in balances.values()),
+                    funds=[dict(fund, paid_kwh=paid_funds.get(fund['id'], 0),
+                                remaining_kwh=max(0, fund['limit_kwh'] - paid_funds.get(fund['id'], 0)))
+                           for fund in funds])
 
     def promise(self, account, household, heat, reference):
         row = get(self.accounts, account)
-        balance = get(self._balance(row)['balances'], household)
+        book = self._balance(row)
+        balance = get(book['balances'], household)
         require(number(heat, 1) <= max(0, balance['entitlement_kwh'] - balance['promised_kwh']),
                 'above_unpromised_balance')
-        row['promises'].append(dict(household=household, heat_kwh=heat, reference=name(reference), at=self.at))
+        item = dict(household=household, heat_kwh=heat, reference=name(reference), at=self.at)
+        if self._funds(row):
+            row['promises'].append(item)
+            try:
+                self._fund_arrangement(row, self._balance(row)['balances'])
+            except RuleError:
+                row['promises'].remove(item)
+                raise
+            book = self._balance(row)
+        else:
+            row['promises'].append(item)
         return self._balance(row)
 
     def payout(self, account, household, heat, receipt):
@@ -534,6 +604,13 @@ class State:
                 claimable_kwh=balance['claimable_kwh'])
         item = dict(id=receipt, household=household, heat_kwh=heat, at=self.at,
                     revision=row['revisions'][-1]['number'])
+        if self._funds(row):
+            nodes, capacity, eligible = self._fund_arrangement(row, book['balances'])
+            node = (row['id'], household)
+            order = [fund['id'] for fund in self._funds(row)]
+            plan = choose_funds(nodes, capacity, eligible, node, heat, order)
+            require(plan is not None, 'fund_arrangement_lost', household=household)
+            item['funds'] = plan
         self.receipts[receipt] = item
         row['receipts'].append(item)
         return self._balance(row)
