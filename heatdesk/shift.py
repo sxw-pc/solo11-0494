@@ -70,8 +70,26 @@ def open_items(at, snapshot, *, trials, permits, earlier_unfinalized):
 
     if not window['finalized']:
         ready = at >= window['end'] and not earlier_unfinalized
+        batch_decisions = snapshot.get('batch_decisions', [])
+        choices = [decision for decision in batch_decisions if decision.get('requires_decision')] if ready else []
+        decision = None
+        if choices:
+            decision = dict(
+                kind='batch_extra_usage',
+                required=True,
+                action='finalize',
+                message='窗口已到封账时刻且前窗已封账；分批片区还有可由调度员确认的额外蓄热用量，'
+                        '请按 options 中各片区的 0..max_kwh 提交 finalize 的 extra 字段。',
+                options=[dict(district=item['district'], min_kwh=0, max_kwh=item['extra_max_kwh'],
+                              automatic_kwh=item['backstop_kwh'], measured_kwh=item['measured_kwh'],
+                              demand_kwh=item['demand_kwh'], critical_kwh=item['critical_kwh'])
+                         for item in choices],
+                submit=dict(window=window['id'],
+                            extra={item['district']: 0 for item in choices}),
+            )
         items.append(dict(kind='finalize', id=window['id'], role='dispatch', disposition='waiting',
                           next_action='finalize' if ready else None,
+                          decision=decision, batch_decisions=batch_decisions,
                           eligible_at=window['end'], earlier_unfinalized=earlier_unfinalized,
                           deliveries=[dict(request=row['id'], **row['delivery'])
                                       for row in sorted(snapshot['requests'], key=lambda row: row['id'])
